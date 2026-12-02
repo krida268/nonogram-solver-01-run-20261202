@@ -1,7 +1,10 @@
-// Deterministic nonogram solver: exact DP line solving, probing, and
-// backtracking search with arrangement branching, lookahead cell choice and
-// deterministic restarts. Work is budgeted by counted DP operations, never
-// by the clock, so two runs agree byte for byte.
+// Nonogram solver for make.fun nonogram-solver-01-run-20261202.
+// Strategy: exact automaton DP line solving with fixed-point propagation,
+// failed-literal probing, counting DP for cell probabilities, belief
+// propagation between rows and columns for the large tier, and limited
+// discrepancy search with arrangement branching. All budgets are counted
+// work units (DP cells), never wall-clock reads, so repeated runs of the
+// same input produce byte-identical output.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -12,9 +15,9 @@ const UNKNOWN = 0;
 const FILLED = 1;
 const EMPTY = 2;
 
-// Global work budget in DP-cell units (calibrated so the whole set runs
-// well inside the 60 s wall on a slower sandbox CPU).
-const GLOBAL_WORK = 1100000000;
+// Total counted-work budget for the whole set, calibrated to finish well
+// inside the 60 second sandbox wall on a single slower CPU.
+const GLOBAL_WORK = 1150000000;
 
 function parsePuzzle(text) {
   const lines = text.trim().split('\n');
@@ -32,8 +35,8 @@ function parsePuzzle(text) {
   return { width, height, rows, cols };
 }
 
-// Build the automaton for one line clue. States: (block j, run r) for
-// r = 0..clue[j], plus a final state (k, 0). Transitions on empty/filled.
+// Automaton for one clue: states (block j, run r) for r = 0..clue[j],
+// plus one final state. Transitions on empty / filled cells.
 function buildLine(clue, n) {
   const k = clue.length;
   const offsets = [];
@@ -50,19 +53,19 @@ function buildLine(clue, n) {
   for (let j = 0; j < k; j++) {
     const o = offsets[j];
     const L = clue[j];
-    transE[o] = o; // (j,0) on empty stays
-    transF[o] = o + 1; // (j,0) on filled starts the block
+    transE[o] = o;
+    transF[o] = o + 1;
     for (let r = 1; r < L; r++) transF[o + r] = o + r + 1;
-    transE[o + L] = j + 1 < k ? offsets[j + 1] : finalState; // block done, separator
+    transE[o + L] = j + 1 < k ? offsets[j + 1] : finalState;
   }
   transE[finalState] = finalState;
   accept[finalState] = 1;
-  if (k > 0) accept[offsets[k - 1] + clue[k - 1]] = 1; // last block ends at n
+  if (k > 0) accept[offsets[k - 1] + clue[k - 1]] = 1;
   const start = k > 0 ? offsets[0] : finalState;
   return { clue, n, k, S, transE, transF, accept, start };
 }
 
-// Scratch buffers reused across lines (max n = 70, max states ~ 72).
+// Shared scratch space (lines are at most 70 long, states under 96).
 const MAXN = 80;
 const MAXS = 96;
 const fwdB = new Int32Array((MAXN + 1) * MAXS);
@@ -75,7 +78,6 @@ const logSB = new Float64Array(MAXN + 1);
 const lineCells = new Uint8Array(MAXN);
 const forcedPos = new Int32Array(MAXN);
 const forcedVal = new Uint8Array(MAXN);
-// Active-state lists: fwdList[i] holds states reachable at position i.
 const fwdList = new Int32Array((MAXN + 1) * MAXS);
 const fwdCnt = new Int32Array(MAXN + 1);
 const bwdList = new Int32Array((MAXN + 1) * MAXS);
@@ -83,9 +85,8 @@ const bwdCnt = new Int32Array(MAXN + 1);
 const seenStamp = new Int32Array(MAXS);
 let stampGen = 0;
 
-// Boolean line solve. cells: Uint8Array of UNKNOWN/FILLED/EMPTY, length n.
-// Returns -1 on contradiction, else count of forced cells written to
-// forcedPos/forcedVal (positions where the cell is still UNKNOWN).
+// Boolean line solve: returns -1 on contradiction, otherwise the number
+// of forced cells stored in forcedPos / forcedVal.
 function lineSolve(line, cells) {
   const n = line.n;
   const S = line.S;
@@ -194,10 +195,9 @@ function lineSolve(line, cells) {
   return fc2;
 }
 
-// Counting line solve: fills ratioOut[i] = P(cell i filled) over all
-// completions (uniform), returns log(total completions), or -Infinity on
-// contradiction. Counts are rescaled per layer to stay in float range.
-// Only reachable states are visited.
+// Counting line solve: ratioOut[i] gets the filled probability of cell i
+// over all completions; returns log(completions) or -Infinity. Layer
+// counts are rescaled so values stay in float range.
 function lineCount(line, cells, ratioOut) {
   return lineCountGen(line, cells, null, ratioOut);
 }
@@ -332,16 +332,13 @@ function lineCountGen(line, cells, odds, ratioOut) {
   return logTotal;
 }
 
-// Weighted counting DP for belief propagation: filled transitions are
-// weighted by odds[i] (the other dimension's message for cell i), empty
-// transitions by 1. Fills ratioOut with posterior filled probabilities.
+// Weighted counting DP used by belief propagation: filled transitions
+// carry weight odds[i], empty transitions weight 1.
 function lineCountW(line, cells, odds, ratioOut) {
   return lineCountGen(line, cells, odds, ratioOut) === -Infinity ? -Infinity : 0;
 }
 
-// Enumerate completions of a line (full assignments consistent with cells),
-// at most `limit` of them. Returns array of Uint8Array(n) or null if more
-// than limit exist. Uses the boolean DP feasibility tables.
+// Enumerate line completions up to `limit`; null when more exist.
 function enumerateLine(line, cells, limit) {
   const n = line.n;
   const S = line.S;
@@ -387,8 +384,7 @@ function enumerateLine(line, cells, limit) {
   return overflow ? null : out;
 }
 
-// Deterministic PRNG (xoshiro128** core on 32-bit words), seeded only from
-// puzzle content and the restart index.
+// Deterministic xoshiro128** PRNG, seeded from puzzle content only.
 function makeRng(seedWords) {
   let s0 = seedWords[0] >>> 0;
   let s1 = seedWords[1] >>> 0;
@@ -452,13 +448,13 @@ class Solver {
     this.timedOut = false;
     this.bpEvery = 12;
     this.bpIters = 2;
+    this.bpDamp = 0.5;
     this.queue = [];
     this.inQ = new Uint8Array(this.W + this.H);
     this.qHead = 0;
     this.lineLog = new Float64Array(this.W + this.H);
     this.lineRatio = [];
     for (let i = 0; i < this.W + this.H; i++) this.lineRatio.push(new Float64Array(MAXN));
-    // Counting cache keyed by a hash of the line's cells.
     this.cacheHash1 = new Int32Array(this.W + this.H);
     this.cacheHash2 = new Int32Array(this.W + this.H);
     this.cacheValid = new Uint8Array(this.W + this.H);
@@ -507,7 +503,7 @@ class Solver {
   undo(to) {
     while (this.trailLen > to) {
       const id = this.trail[--this.trailLen];
-      this.phase[id] = this.grid[id]; // phase saving for restarts
+      this.phase[id] = this.grid[id];
       this.grid[id] = UNKNOWN;
       this.unknown++;
     }
@@ -524,8 +520,7 @@ class Solver {
     for (let y = 0; y < this.H; y++) lineCells[y] = this.grid[y * W + x];
   }
 
-  // Propagate line solving to a fixed point. Returns false on contradiction
-  // (or budget exhaustion, with this.timedOut set).
+  // Fixed-point line propagation over a dirty-line queue.
   propagate() {
     const H = this.H;
     const W = this.W;
@@ -574,7 +569,7 @@ class Solver {
     return [h1, h2];
   }
 
-  // Counting DP for every line, cached by cell hash. False on contradiction.
+  // Counting DP for all lines, cached by a hash of the line's cells.
   computeCounts() {
     const H = this.H;
     const W = this.W;
@@ -618,8 +613,6 @@ class Solver {
     return c;
   }
 
-  // Combined filled-probability estimate for a cell from its row and column
-  // DP ratios (naive-Bayes combination).
   cellProb(x, y) {
     const rR = this.lineRatio[y][x];
     const rC = this.lineRatio[this.H + x][y];
@@ -633,9 +626,8 @@ class Solver {
     return this.bpActive ? this.bpP[y * this.W + x] : this.cellProb(x, y);
   }
 
-  // Belief propagation between row and column line constraints: each line's
-  // weighted DP turns the other dimension's messages into extrinsic
-  // messages back. Warm-started across calls; damped updates.
+  // Belief propagation: weighted line DPs exchange extrinsic messages
+  // between the row and column dimensions, with damped updates.
   computeBP(iters) {
     const W = this.W;
     const H = this.H;
@@ -665,7 +657,7 @@ class Solver {
           const r = clampP(this.bpPost[x]);
           const o = r / (1 - r) / this.bpOdds[x];
           const nm = o / (1 + o);
-          this.mR[id] = 0.5 * this.mR[id] + 0.5 * nm;
+          this.mR[id] = (1 - this.bpDamp) * this.mR[id] + this.bpDamp * nm;
         }
       }
       for (let x = 0; x < W; x++) {
@@ -682,7 +674,7 @@ class Solver {
           const r = clampP(this.bpPost[y]);
           const o = r / (1 - r) / this.bpOdds[y];
           const nm = o / (1 + o);
-          this.mC[id] = 0.5 * this.mC[id] + 0.5 * nm;
+          this.mC[id] = (1 - this.bpDamp) * this.mC[id] + this.bpDamp * nm;
         }
       }
     }
@@ -697,8 +689,8 @@ class Solver {
     return true;
   }
 
-  // One probing round over candidate cells (most constrained lines first).
-  // Returns 2 if it fixed cells, 1 if no change, 0 contradiction, -1 budget.
+  // Failed-literal probing round. Returns 2 when cells were fixed,
+  // 1 on no change, 0 on contradiction, -1 on budget exhaustion.
   probe(candidateLimit) {
     const H = this.H;
     const W = this.W;
@@ -736,7 +728,7 @@ class Solver {
       if (this.grid[id] !== UNKNOWN) continue;
       const tr = this.trialCell(id);
       if (tr === null) return this.timedOut ? -1 : 0;
-      const { okF, implF, implFvals, okE, implE, implEvals } = tr;
+      const { okF, implFvals, okE, implE, implEvals } = tr;
       if (!okF && !okE) return 0;
       this.clearQueue();
       if (!okF) {
@@ -769,20 +761,16 @@ class Solver {
     return changed ? 2 : 1;
   }
 
-  // Trial a cell both ways under propagation; returns implication data or
-  // null on budget exhaustion. Grid is restored on return.
+  // Try both values of a cell under propagation; the grid is restored.
   trialCell(id) {
     let cp = this.trailLen;
     this.clearQueue();
     this.setCell(id, FILLED);
     const okF = this.propagate();
-    let implF = null;
     let implFvals = null;
     if (okF) {
-      implF = [];
       implFvals = new Map();
       for (let t = cp; t < this.trailLen; t++) {
-        implF.push(this.trail[t]);
         implFvals.set(this.trail[t], this.grid[this.trail[t]]);
       }
     }
@@ -804,14 +792,11 @@ class Solver {
     }
     this.undo(cp);
     if (this.timedOut) return null;
-    return { okF, implF, implFvals, okE, implE, implEvals };
+    return { okF, implFvals, okE, implE, implEvals };
   }
 
-  // Branch on the most confident unknown cell (combined row/column DP
-  // probability farthest from a coin toss), majority value first. Only
-  // when even the best confidence is low does it spend work probing the
-  // top candidates. Returns {fixed:true} when probing fixed something,
-  // {id, firstVal} for a branching cell, or null on contradiction.
+  // Pick the most confident unknown cell; probe it first when even the
+  // best confidence is low.
   chooseBranch() {
     const H = this.H;
     const W = this.W;
@@ -831,7 +816,6 @@ class Solver {
     cands.sort((a, b) => b.score - a.score || a.id - b.id);
     const topK = cands.slice(0, Math.min(5, cands.length));
     if (topK[0].conf < 0.4) {
-      // Low-confidence decision: probe the top candidate before branching.
       const cand = topK[0];
       const tr = this.trialCell(cand.id);
       if (tr === null) return null;
@@ -878,9 +862,8 @@ class Solver {
     return { id: pick.id, firstVal };
   }
 
-  // Depth-first search with a discrepancy budget: taking the heuristic's
-  // preferred value costs 0, the other value costs 1. Iterating the budget
-  // upward explores descents near the greedy path first.
+  // Depth-first search with a discrepancy budget: the heuristic's
+  // preferred branch costs 0, the alternative costs 1.
   dfs(depth, discLeft) {
     if (this.work > this.budget) {
       this.timedOut = true;
@@ -905,9 +888,7 @@ class Solver {
         return FAILED;
       }
       if (this.unknown <= 400) {
-        // Endgame: strong probing closes small remainders that the
-        // discrepancy-limited descent keeps missing.
-        const r = this.probe(200);
+        const r = this.probe(140);
         if (r === 0) {
           this.undo(cp);
           return FAILED;
@@ -927,7 +908,7 @@ class Solver {
       }
       break;
     }
-    // Arrangement branching when some line has few completions.
+    // Arrangement branching when some line has few completions left.
     let bestLine = -1;
     let bestLog = Infinity;
     for (let i = 0; i < this.H + this.W; i++) {
@@ -983,7 +964,6 @@ class Solver {
         return FAILED;
       }
     }
-    // Cell branching with lookahead choice.
     const choice = this.chooseBranch();
     if (choice === null) {
       this.undo(cp);
@@ -1018,10 +998,10 @@ class Solver {
     this.resetQueueAll();
     if (!this.propagate()) return false;
     if (this.unknown === 0) return true;
-    const large = this.W * this.H > 2600;
-    // Root probing while it keeps paying off. Small and mid puzzles get
-    // full probing rounds (they cascade to near-solved); large ones probe
-    // only the most constrained lines' cells under a tight work cap.
+    const area = this.W * this.H;
+    const tier = area <= 1600 ? 0 : area <= 2600 ? 1 : 2;
+    const large = tier === 2;
+    // Root probing while it keeps paying off.
     const probeCap = large ? 500 : 100000;
     const probeWorkCap = large ? 0.12 : 0.5;
     const gainMin = large ? 0.015 : 0.004;
@@ -1038,26 +1018,41 @@ class Solver {
     this.rootTrail = this.trailLen;
     this.bestUnknown = this.unknown;
     this.bestGrid = Int8Array.from(this.grid);
-    if (!large) {
+    if (tier === 0) {
       this.restart = 0;
       this.nodeLimit = Infinity;
       this.clearQueue();
       if (this.dfs(0, 1000000) === SOLVED) return true;
       this.undo(this.rootTrail);
     } else {
-      // Belief propagation gives the large tier a far more accurate
-      // descent heuristic; limited-discrepancy iterations then explore
-      // near that descent. BP behaviour is instance-sensitive, so the
-      // budget is split across attempts with different BP refresh
-      // regimes, phases and activity carried across attempts.
-      const configs = [
-        { every: 12, iters: 2 },
-        { every: 8, iters: 3 },
-        { every: 20, iters: 4 },
-        { every: 6, iters: 2 },
-        { every: 10, iters: 3 },
-        { every: 16, iters: 3 },
+      if (tier === 1) {
+        // Mid tier: plain search first on part of the budget (it closes
+        // most of these), belief propagation as the fallback.
+        const cap = this.work + (this.globalBudget - this.work) * 0.45;
+        this.budget = cap;
+        this.restart = 0;
+        this.nodeLimit = Infinity;
+        this.clearQueue();
+        if (this.dfs(0, 1000000) === SOLVED) return true;
+        this.undo(this.rootTrail);
+        this.budget = this.globalBudget;
+        this.timedOut = false;
+      }
+      // Large tier: belief propagation guides limited-discrepancy search
+      // across several BP refresh regimes.
+      const allConfigs = [
+        { every: 12, iters: 2, damp: 0.5 },
+        { every: 8, iters: 3, damp: 0.4 },
+        { every: 20, iters: 4, damp: 0.6 },
+        { every: 6, iters: 2, damp: 0.35 },
+        { every: 10, iters: 3, damp: 0.5 },
+        { every: 16, iters: 3, damp: 0.65 },
+        { every: 5, iters: 4, damp: 0.45 },
+        { every: 24, iters: 2, damp: 0.55 },
       ];
+      // Retries start from a rotated regime so a fresh BP behaviour leads.
+      const rot = this.salt % allConfigs.length;
+      const configs = allConfigs.slice(rot).concat(allConfigs.slice(0, rot));
       const discSchedule = [0, 1, 2, 3, 4, 6, 8, 11, 15, 20, 28, 40, 60, 1000000];
       let iter = 0;
       outer: for (const disc of discSchedule) {
@@ -1065,14 +1060,12 @@ class Solver {
           if (this.work >= this.globalBudget) break outer;
           this.bpEvery = cfg.every;
           this.bpIters = cfg.iters;
+          this.bpDamp = cfg.damp;
           this.bpActive = false;
           if (!this.computeBP(4)) return false;
-          // Low-discrepancy rounds run clean (no saved phases or random
-          // picks) so each BP regime gets its own pure descent; phases
-          // join from discrepancy 2 upward.
           this.restart = disc >= 2 ? 1 : 0;
           this.rng = makeRng(puzzleSeed(this.puzzle, iter + this.salt * 10007));
-          this.nodeLimit = disc >= 1000000 ? Infinity : 60000;
+          this.nodeLimit = disc >= 1000000 ? Infinity : 45000;
           this.restartNodes = 0;
           this.clearQueue();
           const r = this.dfs(0, disc);
@@ -1083,7 +1076,6 @@ class Solver {
         }
       }
     }
-    // Fallback: the most-determined grid seen (valid format, scores 0).
     if (this.bestGrid) this.grid.set(this.bestGrid);
     return false;
   }
@@ -1113,10 +1105,10 @@ function main() {
     }
     jobs.push({ id, puzzle, area: puzzle.width * puzzle.height });
   }
-  // Easiest first. Each instance gets a tier base budget, capped so later
-  // instances keep a minimum reserve; unused work flows forward.
-  const baseOf = (area) => (area <= 800 ? 25000000 : area <= 2600 ? 260000000 : 340000000);
-  const reserveOf = (area) => (area <= 800 ? 5000000 : area <= 2600 ? 70000000 : 90000000);
+  // Easiest instances first; each gets a tier base budget while later
+  // instances keep a reserve, and unused work flows forward.
+  const baseOf = (area) => (area <= 800 ? 20000000 : area <= 1600 ? 160000000 : 280000000);
+  const reserveOf = (area) => (area <= 800 ? 4000000 : area <= 1600 ? 50000000 : 110000000);
   const order = [...jobs].sort((a, b) => a.area - b.area);
   let remainingWork = GLOBAL_WORK;
   const results = new Map();
@@ -1135,9 +1127,7 @@ function main() {
     if (remainingWork < 0) remainingWork = 0;
     results.set(job.id, { solver, solved });
   }
-  // Second passes: leftover work goes to unsolved instances with a
-  // different search seed, so a regime that missed first time gets
-  // another, differently-seeded attempt.
+  // Second passes give unsolved instances a differently seeded retry.
   for (let pass = 1; pass <= 2; pass++) {
     const unsolved = jobs.filter((j) => !results.get(j.id).solved);
     if (unsolved.length === 0 || remainingWork < 40000000) break;
